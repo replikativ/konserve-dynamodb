@@ -47,3 +47,11 @@
       (is (= :konserve.dynamodb/overflow-disabled
              (try (layout/plan-batch kvs false) nil
                   (catch Exception e (:type (ex-data e)))))))))
+
+(deftest manifests-of-long-keys-are-budgeted
+  (testing "a moved-out value's manifest carries its key: long keys count
+            against the transaction too, and the planned total is checked"
+    (let [long-key (fn [i] (str (apply str (repeat 2000 \k)) "-" i))
+          kvs (map (fn [i] [(long-key i) (data (* 380 1024))]) (range 12))
+          plans (layout/plan-batch kvs true)]
+      (is (<= (batch-size plans) layout/transaction-limit)))))
