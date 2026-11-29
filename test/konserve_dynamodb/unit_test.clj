@@ -8,7 +8,8 @@
            [java.util HashMap]
            [software.amazon.awssdk.services.dynamodb DynamoDbClient]
            [software.amazon.awssdk.services.dynamodb.model
-            AttributeValue BatchGetItemResponse BatchWriteItemResponse TransactWriteItemsResponse GetItemResponse KeysAndAttributes]))
+            AttributeValue BatchGetItemResponse BatchWriteItemResponse TransactWriteItemsResponse GetItemResponse KeysAndAttributes
+            ScanResponse TransactWriteItem WriteRequest]))
 
 (defn- fake-client [f]
   (Proxy/newProxyInstance
@@ -142,3 +143,103 @@
                             "Fragment" (layout/binary-attr (byte-array 1))}) (range 60))]
     (#'dynamo/stage-fragments! client "test" [{:fragments items}])
     (is (= [25 25 10] @sizes))))
+
+(defn- delete-request-keys [requests]
+  (mapv (fn [^WriteRequest w] (.s ^AttributeValue (get (.key (.deleteRequest w)) "Key"))) requests))
+
+(deftest multi-delete-deletes-keys-a-stale-read-missed
+  (testing "a pre-read that does not see a key must not keep it from being deleted.
+            The read here sees only \"a\", as an eventually consistent read can,
+            right after a write of \"b\". Before the fix only \"a\" was deleted
+            while multi-dissoc reported \"b\" as gone."
+    (let [reads (atom []) transactions (atom [])
+          client (fake-client
+                  (fn [method request]
+                    (case method
+                      "batchGetItem" (do (swap! reads conj request)
+                                         (batch-response [(key-item "a")] {}))
+                      "transactWriteItems" (do (swap! transactions conj request)
+                                               (.build (TransactWriteItemsResponse/builder))))))
+          ;; The store reads eventually consistently, the default.
+          backing (dynamo/->DynamoDBStore client "test" false (atom {}))
+          result (sl/-multi-delete-blobs backing ["a" "b" "a"] {:sync? true})]
+      (is (= {"a" true "b" false} result))
+      (is (= 1 (count @transactions)))
+      (is (= ["a" "b"]
+             (mapv (fn [^TransactWriteItem t] (.s ^AttributeValue (get (.key (.delete t)) "Key")))
+                   (.transactItems (first @transactions))))
+          "every requested key is deleted, once, whatever the pre-read saw")
+      (let [^KeysAndAttributes ka (get (.requestItems (first @reads)) "test")]
+        (is (true? (.consistentRead ka)) "the existence report is strongly consistent")
+        (is (= "#k" (.projectionExpression ka)) "and reads no values")))))
+
+(deftest batch-delete-chunks-retries-and-accounts-every-key
+  (let [requests (atom [])
+        client (fake-client
+                (fn [method request]
+                  (is (= "batchWriteItem" method))
+                  (swap! requests conj (delete-request-keys (get (.requestItems request) "test")))
+                  ;; The first call of each chunk leaves its last item unprocessed.
+                  (let [items (get (.requestItems request) "test")]
+                    (-> (BatchWriteItemResponse/builder)
+                        (.unprocessedItems ^java.util.Map
+                         (if (> (count items) 1) {"test" [(last items)]} {}))
+                        .build))))
+        backing (dynamo/->DynamoDBStore client "test" false (atom {}))
+        ks (mapv #(str "k" %) (range 30))]
+    (with-redefs-fn {#'dynamo/batch-read-backoff! (fn [_])}
+      (fn []
+        (is (= {:deleted (set ks) :failed {}}
+               (sl/-batch-delete-blobs backing (into ks ["k0" "k1"]) {:sync? true})))))
+    (is (= [(subvec ks 0 25) ["k24"] (subvec ks 25 30) ["k29"]] @requests)
+        "at most 25 keys per request, duplicates sent once, only unprocessed items retried")))
+
+(deftest batch-delete-reports-exhausted-keys-as-failed
+  (let [calls (atom 0)
+        client (fake-client
+                (fn [_ request]
+                  (swap! calls inc)
+                  (let [items (get (.requestItems request) "test")]
+                    (-> (BatchWriteItemResponse/builder)
+                        (.unprocessedItems ^java.util.Map
+                         {"test" (filterv #(= "stuck" (first (delete-request-keys [%]))) items)})
+                        .build))))
+        backing (dynamo/->DynamoDBStore client "test" false (atom {}))]
+    (with-redefs-fn {#'dynamo/batch-read-backoff! (fn [_])}
+      (fn []
+        (let [{:keys [deleted failed]} (sl/-batch-delete-blobs backing ["a" "stuck" "b"] {:sync? true})]
+          (is (= #{"a" "b"} deleted))
+          (is (= #{"stuck"} (set (keys failed))))
+          (is (= :konserve.dynamodb/batch-delete-incomplete (:type (ex-data (get failed "stuck")))))
+          (is (= 9 @calls) "one request plus eight bounded retries"))))))
+
+(deftest batch-delete-transport-errors-throw
+  (let [failure (ex-info "network failure" {:sentinel true})
+        backing (dynamo/->DynamoDBStore (fake-client (fn [_ _] (throw failure))) "test" false (atom {}))]
+    (is (identical? failure (try (sl/-batch-delete-blobs backing ["a"] {:sync? true})
+                                 (catch Exception e e))))
+    (is (= {:deleted #{} :failed {}} (sl/-batch-delete-blobs backing [] {:sync? true})))))
+
+(deftest key-page-request-and-cursor
+  (let [requests (atom [])
+        client (fake-client
+                (fn [_ request]
+                  (swap! requests conj request)
+                  (-> (ScanResponse/builder)
+                      (.items ^java.util.Collection [(key-item "a") (key-item "konserve.fragment/x/0")])
+                      (.lastEvaluatedKey ^java.util.Map (if (= 1 (count @requests))
+                                                          (key-item "konserve.fragment/x/0")
+                                                          {}))
+                      .build)))
+        backing (dynamo/->DynamoDBStore client "test" false (atom {}))
+        first-page (sl/-key-page-blobs backing nil {:sync? true :limit 2})
+        last-page (sl/-key-page-blobs backing (:cursor first-page) {:sync? true :limit 2})
+        [r1 r2] @requests]
+    (is (= {:keys ["a"] :cursor "konserve.fragment/x/0"} first-page)
+        "fragments are not listed, but the cursor may be one")
+    (is (= {:keys ["a"] :cursor nil} last-page))
+    (is (= 2 (.limit r1)))
+    (is (= "#k" (.projectionExpression r1)))
+    (is (empty? (.exclusiveStartKey r1)))
+    (is (= (key-item "konserve.fragment/x/0") (into {} (.exclusiveStartKey r2))))
+    (is (thrown? Exception (sl/-key-page-blobs backing nil {:sync? true :limit 0})))))
