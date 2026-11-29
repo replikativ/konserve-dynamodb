@@ -264,10 +264,32 @@
       (is (every? #(identical? failure %) (vals failed)))
       (is (= 2 @calls)))))
 
+(deftest batch-delete-keeps-keys-a-response-confirmed-when-the-retry-throws
+  (testing "DynamoDB processes \"a\", returns \"b\" unprocessed, and the retry of
+            \"b\" throws: \"a\" was deleted and is reported so"
+    (let [failure (ex-info "throttled" {:sentinel true})
+          calls (atom [])
+          client (fake-client (fn [_ request]
+                                (let [items (get (.requestItems request) "test")]
+                                  (swap! calls conj (delete-request-keys items))
+                                  (if (= 1 (count @calls))
+                                    (-> (BatchWriteItemResponse/builder)
+                                        (.unprocessedItems ^java.util.Map {"test" [(last items)]})
+                                        .build)
+                                    (throw failure)))))
+          backing (dynamo/->DynamoDBStore client "test" false (atom {}))]
+      (with-redefs-fn {#'dynamo/batch-read-backoff! (fn [_])}
+        (fn []
+          (is (= {:deleted #{"a"} :failed {"b" failure}}
+                 (sl/-batch-delete-blobs backing ["a" "b"] {:sync? true})))
+          (is (= [["a" "b"] ["b"]] @calls)))))))
+
 (deftest new-methods-run-async
   (let [failure (ex-info "network failure" {:sentinel true})
+        threads (atom #{})
         ok (dynamo/->DynamoDBStore
             (fake-client (fn [method _]
+                           (swap! threads conj (.getName (Thread/currentThread)))
                            (case method
                              "batchWriteItem" (.build (BatchWriteItemResponse/builder))
                              "scan" (-> (ScanResponse/builder)
@@ -280,4 +302,7 @@
     (is (= {:keys ["a"] :cursor nil} (<!! (sl/-key-page-blobs ok nil {:sync? false :limit 10}))))
     (is (identical? failure (<!! (sl/-batch-delete-blobs broken ["a"] {:sync? false})))
         "an async failure is delivered on the channel")
-    (is (identical? failure (<!! (sl/-key-page-blobs broken nil {:sync? false}))))))
+    (is (identical? failure (<!! (sl/-key-page-blobs broken nil {:sync? false}))))
+    (is (seq @threads))
+    (is (not-any? #(.startsWith ^String % "async-dispatch") @threads)
+        "requests and retry backoff do not hold a core.async dispatch thread")))
