@@ -5,6 +5,13 @@ All notable, user-visible changes to konserve-dynamodb are documented here.
 ## Unreleased
 
 ### Added
+- **Paged key listing and native batch deletion for GC sweeps.** The DynamoDB backing
+  implements konserve's `PKeyPageBackingStore` (one `Scan` page at a time, key
+  attribute only, the last key as cursor) and `PBatchDeleteBackingStore`
+  (`BatchWriteItem` deletes, 25 keys per request, unprocessed items retried with
+  bounded backoff and then reported as failed). `konserve.gc/sweep!` and
+  `k/batch-dissoc` use them instead of listing the whole table with `k/keys` and
+  deleting through 100-key transactions. Requires konserve `0.9.407`+.
 - **Read-miss-safe reads (one GetItem, no probe).** The DynamoDB backing implements
   konserve's `PReadMissSafe` and `-read-header` throws `store-key-not-found-ex` when
   GetItem returns no item (an absent key has no "Header"). On a konserve that supports
@@ -13,7 +20,14 @@ All notable, user-visible changes to konserve-dynamodb are documented here.
   it too. Requires konserve `0.9.354`+.
 
 ### Changed
-- konserve `0.9.342` → `0.9.354`.
+- konserve `0.9.342` → `0.9.354` → `0.9.407`.
+
+### Fixed
+- **`multi-dissoc` deletes every requested key.** It used to pre-read the keys with the
+  store's read consistency (eventual by default) and delete only the keys that read
+  found, so a key written just before could stay stored while it was reported as
+  deleted. Every requested key is now deleted in the transaction; the strongly
+  consistent pre-read only reports which keys existed.
 - CI now runs the compliance suite (sync + async) against a DynamoDB Local service
   container, plus a smoke load-check that catches a stale konserve pin; the release is
   gated on both.
