@@ -4,6 +4,16 @@ All notable, user-visible changes to konserve-dynamodb are documented here.
 
 ## Unreleased
 
+### Fixed
+- **A multi-key write with one large value no longer fails when the batch fits.**
+  Since the oversized-blob support, `multi-assoc` gave every item an even share of
+  the 4 MiB transaction budget, so with `:overflow-write? false` (the default) a
+  batch such as Datahike's commit, one large index node among many small ones,
+  failed with `:konserve.dynamodb/overflow-disabled` although every item and the
+  whole batch fit DynamoDB's limits. The batch is now planned as a whole: values
+  stay inline while each fits the item limit and the batch fits the
+  transaction; with overflow writes enabled the largest move out until it does.
+
 ### Added
 - **Paged key listing and native batch deletion for GC sweeps.** The DynamoDB backing
   implements konserve's `PKeyPageBackingStore` (one `Scan` page at a time, key
