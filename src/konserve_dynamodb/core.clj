@@ -712,12 +712,12 @@
                                     :item-count (count store-key-values)}))
                    (try
             ;; Create a transact write items request with all our items
-                     (let [;; Per-item budgets keep the complete publication under 4 MiB.
-                           ;; Large payloads are staged outside this transaction; every
-                           ;; logical key still changes atomically in the single request.
-                           budget (min layout/item-limit
-                                       (quot layout/transaction-limit (max 1 (count store-key-values))))
-                           plans (mapv (fn [[key data]] (layout/plan key data budget (true? (:overflow-write? this)))) store-key-values)
+                     (let [;; The batch is planned as a whole to fit one transaction: an
+                           ;; even per-item share of 4 MiB refused a batch with one large
+                           ;; value that fit. Large payloads are staged outside this
+                           ;; transaction; every logical key still changes atomically in
+                           ;; the single request.
+                           plans (layout/plan-batch store-key-values (true? (:overflow-write? this)))
                            _ (stage-fragments! client table plans)
                            ^ArrayList transact-items (ArrayList.)
                            _ (doseq [{:keys [item]} plans]

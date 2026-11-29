@@ -97,6 +97,36 @@
                                                                        (int (min length (* (inc i) fragment-size)))))}))
                           (range n))})))))
 
+(def ^:private manifest-reserve
+  "A bound on a manifest item's size, for planning which values to move out."
+  1024)
+
+(defn plan-batch
+  "Plan the items of one multi-key write so they fit a single transaction:
+   each item within `item-limit` and all of them within `transaction-limit`.
+   Values stay inline while that holds. With `overflow-write?`, values above
+   `item-limit` are moved out first, then the largest remaining ones until the
+   batch fits; without it a batch that cannot fit inline is refused
+   (`:konserve.dynamodb/overflow-disabled`), and one that can is written as is.
+   `key-datas` is a sequence of [key data]."
+  [key-datas overflow-write?]
+  (let [key-datas (vec key-datas)
+        sizes (mapv (fn [[k d]] (item-size (inline-item k d))) key-datas)
+        n (count key-datas)
+        total (fn [out] (reduce + (map (fn [i] (if (out i) manifest-reserve (nth sizes i))) (range n))))
+        too-large (set (filter #(> (nth sizes %) item-limit) (range n)))
+        by-size (sort-by #(- (nth sizes %)) (remove too-large (range n)))
+        out (loop [out too-large
+                   [i & more] by-size]
+              (if (or (<= (total out) transaction-limit) (nil? i))
+                out
+                (recur (conj out i) more)))]
+    (mapv (fn [i [k d]]
+            ;; a value moved out gets a budget just below its inline size, so
+            ;; `plan` moves it and still checks its manifest against item-limit
+            (plan k d (if (out i) (min item-limit (dec (nth sizes i))) item-limit) overflow-write?))
+          (range n) key-datas)))
+
 (defn manifest [item]
   (when (contains? item "Format")
     (try
