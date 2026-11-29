@@ -1,7 +1,7 @@
 (ns konserve-dynamodb.core
   "DynamoDB based konserve backend."
   (:require
-   [clojure.core.async :refer [<!!]]
+   [clojure.core.async :as async :refer [<!!]]
    [konserve.protocols :as protocols]
    [konserve-dynamodb.layout :as layout]
    [konserve.impl.defaults :refer [connect-default-store normalize-store-config]]
@@ -199,39 +199,39 @@
    (batch-get-items client table-name store-keys consistent-read? false))
   ([^DynamoDbClient client ^String table-name store-keys ^Boolean consistent-read? keys-only?]
    (when (seq store-keys)
-    (let [keys-list (mapv (fn [store-key]
-                            {"Key" (.build (.s (AttributeValue/builder) store-key))})
-                          (distinct store-keys))
-          ^KeysAndAttributes keys-and-attrs (-> (cond-> (-> (KeysAndAttributes/builder)
-                                                            (.keys ^java.util.Collection keys-list)
-                                                            (.consistentRead consistent-read?))
-                                                  ;; `Key` is a reserved word in expressions.
-                                                  keys-only? (-> (.projectionExpression "#k")
-                                                                 (.expressionAttributeNames ^Map {"#k" "Key"})))
-                                                .build)]
-      (loop [pending {table-name keys-and-attrs}
-             items []
-             attempt 0]
-        (let [request (-> (BatchGetItemRequest/builder)
-                          (.requestItems ^Map pending)
-                          .build)
-              ^BatchGetItemResponse response (.batchGetItem client ^BatchGetItemRequest request)
-              items (into items (get (.responses response) table-name))
-              remaining (.unprocessedKeys response)]
-          (if (empty? remaining)
-            (-> (BatchGetItemResponse/builder)
-                (.responses ^Map {table-name items})
-                .build)
-            (if (>= attempt 8)
-              (throw (ex-info "DynamoDB batch read retries exhausted"
-                              {:type :konserve.dynamodb/batch-read-incomplete
-                               :table table-name
-                               :attempts (inc attempt)
-                               :unprocessed-count (reduce + (map #(count (.keys ^KeysAndAttributes %))
-                                                                 (vals remaining)))}))
-              (do
-                (batch-read-backoff! attempt)
-                (recur remaining items (inc attempt)))))))))))
+     (let [keys-list (mapv (fn [store-key]
+                             {"Key" (.build (.s (AttributeValue/builder) store-key))})
+                           (distinct store-keys))
+           ^KeysAndAttributes keys-and-attrs (-> (cond-> (-> (KeysAndAttributes/builder)
+                                                             (.keys ^java.util.Collection keys-list)
+                                                             (.consistentRead consistent-read?))
+                                                   ;; `Key` is a reserved word in expressions.
+                                                   keys-only? (-> (.projectionExpression "#k")
+                                                                  (.expressionAttributeNames ^Map {"#k" "Key"})))
+                                                 .build)]
+       (loop [pending {table-name keys-and-attrs}
+              items []
+              attempt 0]
+         (let [request (-> (BatchGetItemRequest/builder)
+                           (.requestItems ^Map pending)
+                           .build)
+               ^BatchGetItemResponse response (.batchGetItem client ^BatchGetItemRequest request)
+               items (into items (get (.responses response) table-name))
+               remaining (.unprocessedKeys response)]
+           (if (empty? remaining)
+             (-> (BatchGetItemResponse/builder)
+                 (.responses ^Map {table-name items})
+                 .build)
+             (if (>= attempt 8)
+               (throw (ex-info "DynamoDB batch read retries exhausted"
+                               {:type :konserve.dynamodb/batch-read-incomplete
+                                :table table-name
+                                :attempts (inc attempt)
+                                :unprocessed-count (reduce + (map #(count (.keys ^KeysAndAttributes %))
+                                                                  (vals remaining)))}))
+               (do
+                 (batch-read-backoff! attempt)
+                 (recur remaining items (inc attempt)))))))))))
 
 (def ^:const batch-delete-limit
   "BatchWriteItem accepts at most 25 write requests per call."
@@ -241,45 +241,76 @@
   "Retries of UnprocessedItems per BatchWriteItem chunk before giving up."
   8)
 
+(defn- batch-delete-chunk!
+  "Send one BatchWriteItem of at most 25 deletes and its bounded retries; add the
+   chunk's keys to `acc` as deleted or, if still unprocessed, as failed."
+  [^DynamoDbClient client ^String table-name acc chunk]
+  (let [requests (mapv (fn [store-key]
+                         (let [^DeleteRequest delete (-> (DeleteRequest/builder)
+                                                         (.key ^Map {"Key" (layout/string-attr store-key)})
+                                                         .build)]
+                           (-> (WriteRequest/builder) (.deleteRequest delete) .build)))
+                       chunk)
+        unprocessed
+        (loop [pending {table-name requests} attempt 0]
+          (let [request (-> (BatchWriteItemRequest/builder) (.requestItems ^Map pending) .build)
+                ^BatchWriteItemResponse response (.batchWriteItem client ^BatchWriteItemRequest request)
+                remaining (.unprocessedItems response)]
+            (cond
+              (empty? remaining) #{}
+              (>= attempt batch-delete-retries)
+              (into #{} (map (fn [^WriteRequest w]
+                               (.s ^AttributeValue (get (.key (.deleteRequest w)) "Key"))))
+                    (get remaining table-name))
+              :else (do (batch-read-backoff! attempt)
+                        (recur remaining (inc attempt))))))
+        failure (when (seq unprocessed)
+                  (ex-info "DynamoDB BatchWriteItem left items unprocessed after retries"
+                           {:type :konserve.dynamodb/batch-delete-incomplete
+                            :table table-name
+                            :attempts (inc batch-delete-retries)}))]
+    (-> acc
+        (update :deleted into (remove unprocessed) chunk)
+        (update :failed into (map (fn [k] [k failure])) unprocessed))))
+
 (defn batch-delete-items!
   "Delete `store-keys` with BatchWriteItem DeleteRequests: non-atomic, at most 25
    keys per request, idempotent (deleting a missing item succeeds). Unprocessed
    items are retried with bounded backoff; keys still unprocessed afterwards are
    reported in `:failed`. Returns {:deleted #{...} :failed {key diagnostic}}
-   covering every distinct requested key exactly once. Service and transport
-   errors throw: a chunk's outcome is then unknown."
+   covering every distinct requested key exactly once.
+
+   A request that throws (transport, or throttling the SDK's own retries did not
+   overcome) has an unknown outcome. Before any key is confirmed the error is
+   rethrown. After that, the confirmed keys are not discarded: the failing chunk
+   and every chunk not yet sent are reported in `:failed` with the error, and no
+   further request is sent."
   [^DynamoDbClient client ^String table-name store-keys]
-  (reduce
-   (fn [acc chunk]
-     (let [requests (mapv (fn [store-key]
-                            (let [^DeleteRequest delete (-> (DeleteRequest/builder)
-                                                            (.key ^Map {"Key" (layout/string-attr store-key)})
-                                                            .build)]
-                              (-> (WriteRequest/builder) (.deleteRequest delete) .build)))
-                          chunk)
-           unprocessed
-           (loop [pending {table-name requests} attempt 0]
-             (let [request (-> (BatchWriteItemRequest/builder) (.requestItems ^Map pending) .build)
-                   ^BatchWriteItemResponse response (.batchWriteItem client ^BatchWriteItemRequest request)
-                   remaining (.unprocessedItems response)]
-               (cond
-                 (empty? remaining) #{}
-                 (>= attempt batch-delete-retries)
-                 (into #{} (map (fn [^WriteRequest w]
-                                  (.s ^AttributeValue (get (.key (.deleteRequest w)) "Key"))))
-                       (get remaining table-name))
-                 :else (do (batch-read-backoff! attempt)
-                           (recur remaining (inc attempt))))))
-           failure (when (seq unprocessed)
-                     (ex-info "DynamoDB BatchWriteItem left items unprocessed after retries"
-                              {:type :konserve.dynamodb/batch-delete-incomplete
-                               :table table-name
-                               :attempts (inc batch-delete-retries)}))]
-       (-> acc
-           (update :deleted into (remove unprocessed) chunk)
-           (update :failed into (map (fn [k] [k failure])) unprocessed))))
-   {:deleted #{} :failed {}}
-   (partition-all batch-delete-limit (distinct store-keys))))
+  (-> (reduce
+       (fn [acc chunk]
+         (if-let [error (:error acc)]
+           (update acc :failed into (map (fn [k] [k error])) chunk)
+           (try
+             (batch-delete-chunk! client table-name acc chunk)
+             (catch Exception e
+               (if (empty? (:deleted acc))
+                 (throw e)
+                 (-> acc
+                     (assoc :error e)
+                     (update :failed into (map (fn [k] [k e])) chunk)))))))
+       {:deleted #{} :failed {}}
+       (partition-all batch-delete-limit (distinct store-keys)))
+      (dissoc :error)))
+
+(defn- blocking
+  "Run `f`, which blocks on DynamoDB requests and retry backoff, on the calling
+   thread in sync mode and on its own thread in async mode, so that a long batch
+   does not hold one of core.async's few dispatch threads. The async channel
+   yields the result or the exception, as `go-try-` does."
+  [env f]
+  (if (:sync? env)
+    (f)
+    (async/thread (try (f) (catch Throwable e e)))))
 
 (defn scan-key-page
   "One bounded page of the table's physical keys. Scan with `limit` items read
@@ -748,21 +779,19 @@
   PBatchDeleteBackingStore
   (-batch-delete-blobs
     [_ store-keys env]
-    (async+sync (:sync? env) *default-sync-translation*
-                (go-try- (batch-delete-items! client table store-keys))))
+    (blocking env #(batch-delete-items! client table store-keys)))
 
   ;; Bounded key enumeration for `konserve.gc/sweep!`: one Scan page at a time
   ;; instead of `-keys` materializing the whole table.
   PKeyPageBackingStore
   (-key-page-blobs
     [_ cursor env]
-    (async+sync (:sync? env) *default-sync-translation*
-                (go-try-
-                 (let [limit (:limit env 1000)]
-                   (when-not (and (integer? limit) (pos? limit))
-                     (throw (ex-info "Key page :limit must be a positive integer"
-                                     {:type :konserve.dynamodb/invalid-page-limit :limit limit})))
-                   (scan-key-page client table cursor limit consistent-read?)))))
+    (blocking env
+              #(let [limit (:limit env 1000)]
+                 (when-not (and (integer? limit) (<= 1 limit Integer/MAX_VALUE))
+                   (throw (ex-info "Key page :limit must be a positive integer"
+                                   {:type :konserve.dynamodb/invalid-page-limit :limit limit})))
+                 (scan-key-page client table cursor limit consistent-read?))))
 
   PMultiReadBackingStore
   (-multi-read-blobs

@@ -1,6 +1,7 @@
 (ns konserve-dynamodb.unit-test
   "Deterministic service failures; no AWS credentials or emulator required."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.core.async :refer [<!!]]
+            [clojure.test :refer [deftest is testing]]
             [konserve-dynamodb.core :as dynamo]
             [konserve-dynamodb.layout :as layout]
             [konserve.impl.storage-layout :as sl])
@@ -243,3 +244,40 @@
     (is (empty? (.exclusiveStartKey r1)))
     (is (= (key-item "konserve.fragment/x/0") (into {} (.exclusiveStartKey r2))))
     (is (thrown? Exception (sl/-key-page-blobs backing nil {:sync? true :limit 0})))))
+
+(deftest batch-delete-keeps-confirmed-keys-when-a-later-request-throws
+  (testing "a request that throws after earlier chunks were confirmed (e.g. throttling
+            the SDK's retries did not overcome) does not discard those confirmed
+            deletes: the rest is reported failed and no further request is sent"
+    (let [failure (ex-info "throttled" {:sentinel true})
+          calls (atom 0)
+          client (fake-client (fn [_ _]
+                                (if (= 1 (swap! calls inc))
+                                  (.build (BatchWriteItemResponse/builder))
+                                  (throw failure))))
+          backing (dynamo/->DynamoDBStore client "test" false (atom {}))
+          ks (mapv #(str "k" %) (range 60))
+          {:keys [deleted failed] :as result} (sl/-batch-delete-blobs backing ks {:sync? true})]
+      (is (= #{:deleted :failed} (set (keys result))))
+      (is (= (set (subvec ks 0 25)) deleted))
+      (is (= (set (subvec ks 25)) (set (keys failed))))
+      (is (every? #(identical? failure %) (vals failed)))
+      (is (= 2 @calls)))))
+
+(deftest new-methods-run-async
+  (let [failure (ex-info "network failure" {:sentinel true})
+        ok (dynamo/->DynamoDBStore
+            (fake-client (fn [method _]
+                           (case method
+                             "batchWriteItem" (.build (BatchWriteItemResponse/builder))
+                             "scan" (-> (ScanResponse/builder)
+                                        (.items ^java.util.Collection [(key-item "a")])
+                                        .build))))
+            "test" false (atom {}))
+        broken (dynamo/->DynamoDBStore (fake-client (fn [_ _] (throw failure))) "test" false (atom {}))]
+    (is (= {:deleted #{"a" "b"} :failed {}}
+           (<!! (sl/-batch-delete-blobs ok ["a" "b"] {:sync? false}))))
+    (is (= {:keys ["a"] :cursor nil} (<!! (sl/-key-page-blobs ok nil {:sync? false :limit 10}))))
+    (is (identical? failure (<!! (sl/-batch-delete-blobs broken ["a"] {:sync? false})))
+        "an async failure is delivered on the channel")
+    (is (identical? failure (<!! (sl/-key-page-blobs broken nil {:sync? false}))))))
