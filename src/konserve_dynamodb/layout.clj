@@ -97,6 +97,49 @@
                                                                        (int (min length (* (inc i) fragment-size)))))}))
                           (range n))})))))
 
+(def ^:private manifest-fields-reserve
+  "A bound on a manifest item's size beyond its key: attribute names, format,
+   generation, chunk count, length and two SHA-256 digests."
+  512)
+
+(defn- manifest-reserve [^String key]
+  (+ manifest-fields-reserve (alength (.getBytes key StandardCharsets/UTF_8))))
+
+(defn plan-batch
+  "Plan the items of one multi-key write so they fit a single transaction:
+   each item within `item-limit` and all of them within `transaction-limit`.
+   Values stay inline while that holds. With `overflow-write?`, values above
+   `item-limit` are moved out first, then the largest remaining ones until the
+   batch fits; without it a batch that cannot fit inline is refused
+   (`:konserve.dynamodb/overflow-disabled`), and one that can is written as is.
+   `key-datas` is a sequence of [key data]."
+  [key-datas overflow-write?]
+  (let [key-datas (vec key-datas)
+        sizes (mapv (fn [[k d]] (item-size (inline-item k d))) key-datas)
+        n (count key-datas)
+        reserves (mapv (fn [[k _]] (manifest-reserve k)) key-datas)
+        total (fn [out] (reduce + (map (fn [i] (if (out i) (nth reserves i) (nth sizes i))) (range n))))
+        too-large (set (filter #(> (nth sizes %) item-limit) (range n)))
+        by-size (sort-by #(- (nth sizes %)) (remove too-large (range n)))
+        out (loop [out too-large
+                   [i & more] by-size]
+              (if (or (<= (total out) transaction-limit) (nil? i))
+                out
+                (recur (conj out i) more)))]
+    (let [plans (mapv (fn [i [k d]]
+                        ;; a value moved out gets a budget just below its inline size, so
+                        ;; `plan` moves it and still checks its manifest against item-limit
+                        (plan k d (if (out i) (min item-limit (dec (nth sizes i))) item-limit) overflow-write?))
+                      (range n) key-datas)
+          planned (reduce + (map (comp item-size :item) plans))]
+      ;; checked before anything is staged: fragments of a transaction that
+      ;; cannot be sent would be left behind
+      (when (> planned transaction-limit)
+        (throw (ex-info "The batch does not fit one DynamoDB transaction"
+                        {:type :konserve.dynamodb/transaction-too-large
+                         :bytes planned :limit transaction-limit})))
+      plans)))
+
 (defn manifest [item]
   (when (contains? item "Format")
     (try
