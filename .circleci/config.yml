@@ -26,7 +26,7 @@ jobs:
           AWS_ACCESS_KEY_ID: dummy
           AWS_SECRET_ACCESS_KEY: dummy
           AWS_REGION: us-west-2
-      - image: amazon/dynamodb-local
+      - image: amazon/dynamodb-local:3.3.2
     steps:
       - checkout
       - run:

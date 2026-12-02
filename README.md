@@ -23,8 +23,7 @@ Add to your dependencies:
    :access-key "your-access-key"
    :secret "your-secret"
    :consistent-read? false  ;; Default: eventual consistency
-   :overflow-write? false  ;; Enable after every reader supports overflow
-   :x-ray? false})          ;; Enable AWS X-Ray tracing
+   :overflow-write? false}) ;; Enable after every reader supports overflow
 
 (def store (k/create-store config {:sync? true}))
 ```
