@@ -9,7 +9,7 @@ All notable, user-visible changes to konserve-dynamodb are documented here.
   declared but never used, and it put AWS SDK v1, Jackson 2.12 and ion-java 1.0.2
   (CVE-2024-21634) on every consumer's classpath. The `:x-ray?` key shown in the
   README was never read; it is removed from the example.
-- AWS SDK 2.29 → 2.59, konserve 0.9.414.
+- AWS SDK 2.29 → 2.59, konserve 0.9.415.
 
 ### Fixed
 - **A multi-key write with one large value no longer fails when the batch fits.**
