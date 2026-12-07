@@ -1,15 +1,18 @@
 (ns konserve-dynamodb.unit-test
   "Deterministic service failures; no AWS credentials or emulator required."
   (:require [clojure.core.async :refer [<!!]]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [konserve-dynamodb.core :as dynamo]
             [konserve-dynamodb.layout :as layout]
-            [konserve.impl.storage-layout :as sl])
+            [konserve.impl.storage-layout :as sl]
+            [konserve.secret :as secret]
+            [konserve.store :as store])
   (:import [java.lang.reflect Proxy InvocationHandler]
-           [java.util HashMap]
+           [java.util HashMap UUID]
            [software.amazon.awssdk.services.dynamodb DynamoDbClient]
            [software.amazon.awssdk.services.dynamodb.model
-            AttributeValue BatchGetItemResponse BatchWriteItemResponse TransactWriteItemsResponse GetItemResponse KeysAndAttributes
+            AttributeValue BatchGetItemResponse BatchWriteItemResponse DynamoDbException TransactWriteItemsResponse GetItemResponse KeysAndAttributes
             ScanResponse TransactWriteItem WriteRequest]))
 
 (defn- fake-client [f]
@@ -28,6 +31,22 @@
       (.responses ^java.util.Map {"test" items})
       (.unprocessedKeys ^java.util.Map unprocessed)
       .build))
+
+(deftest dynamodb-connect-drops-raw-sdk-errors
+  (let [token "private-dynamodb-sdk-token"
+        spec {:backend :dynamodb :id (UUID/randomUUID) :table "test"
+              :session-token (secret/secret token)}
+        failure (-> (DynamoDbException/builder)
+                    (.statusCode 403)
+                    (.message (str "Rejected request with token " token))
+                    (.cause (ex-info "Signed request" {:token token}))
+                    .build)]
+    (with-redefs [dynamo/dynamodb-client (constantly (fake-client (fn [_ _] (throw failure))))]
+      (doseq [e [(try (store/connect-store spec {:sync? true}) (catch Exception e e))
+                 (<!! (store/connect-store spec {:sync? false}))]]
+        (is (= {:type :konserve.dynamodb/request-failed :status 403} (ex-data e)))
+        (is (nil? (ex-cause e)))
+        (is (not (str/includes? (pr-str [(ex-message e) (ex-data e) e]) token)))))))
 
 (deftest get-item-distinguishes-missing-and-failed
   (let [failure (ex-info "network failure" {:sentinel true})

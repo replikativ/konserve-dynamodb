@@ -1,7 +1,7 @@
 (ns konserve-dynamodb.core
   "DynamoDB based konserve backend."
   (:require
-   [clojure.core.async :as async :refer [<!!]]
+   [clojure.core.async :as async]
    [konserve.protocols :as protocols]
    [konserve-dynamodb.layout :as layout]
    [konserve.impl.defaults :refer [connect-default-store normalize-store-config]]
@@ -11,6 +11,7 @@
                                          PBatchDeleteBackingStore PKeyPageBackingStore
                                          -delete-store]]
    [konserve.utils :refer [async+sync *default-sync-translation*]]
+   [konserve.secret :as secret]
    [konserve.store :as store]
    [superv.async :refer [go-try-]]
    [replikativ.logging :as log])
@@ -20,8 +21,9 @@
    (java.nio ByteBuffer)
    (java.security MessageDigest)
    (java.util HashMap Map ArrayList)
-   (software.amazon.awssdk.auth.credentials AwsBasicCredentials StaticCredentialsProvider)
+   (software.amazon.awssdk.auth.credentials AwsBasicCredentials AwsSessionCredentials StaticCredentialsProvider)
    (software.amazon.awssdk.core SdkBytes)
+   (software.amazon.awssdk.core.exception SdkException)
    (software.amazon.awssdk.services.dynamodb DynamoDbClient)
    (software.amazon.awssdk.services.dynamodb.model
     AttributeDefinition
@@ -42,7 +44,9 @@
     DeleteTableRequest
     DescribeTableRequest
     DescribeTableResponse
+    DynamoDbException
     GetItemRequest
+    GetItemResponse
     KeysAndAttributes
     KeySchemaElement
     KeySchemaElement$Builder
@@ -65,29 +69,48 @@
 
 (set! *warn-on-reflection* true)
 
+(defmacro ^:private dynamodb-request [& body]
+  `(try
+     ~@body
+     (catch SdkException e#
+       ;; A service message or SDK cause can echo details of a signed request.
+       (throw (ex-info "DynamoDB request failed."
+                       (cond-> {:type :konserve.dynamodb/request-failed}
+                         (instance? DynamoDbException e#)
+                         (assoc :status (.statusCode ^DynamoDbException e#))))))))
+
 (defn dynamodb-client
   "Creates a new DynamoDB client using the provided options, with explicit credential handling."
-  [opts]
+  [{:keys [endpoint region access-key secret session-token]}]
   (let [builder (DynamoDbClient/builder)]
-    (when (:endpoint opts)
-      (.endpointOverride builder (URI/create (:endpoint opts))))
-    (when (:region opts)
-      (.region builder (software.amazon.awssdk.regions.Region/of (:region opts))))
-    (when (:access-key opts)
-      (let [credentials (StaticCredentialsProvider/create
-                         (AwsBasicCredentials/create (:access-key opts) (:secret opts)))]
-        (.credentialsProvider builder credentials)))
-    (.build builder)))
+    (when endpoint
+      (.endpointOverride builder (URI/create endpoint)))
+    (when region
+      (.region builder (software.amazon.awssdk.regions.Region/of region)))
+    (when access-key
+      (let [access-key (secret/reveal access-key)
+            secret (secret/reveal secret)
+            session-token (secret/reveal session-token)
+            credentials (try
+                          (if session-token
+                            (AwsSessionCredentials/create access-key secret session-token)
+                            (AwsBasicCredentials/create access-key secret))
+                          (catch RuntimeException _
+                            (throw (ex-info "Invalid DynamoDB credentials."
+                                            {:type :konserve.dynamodb/invalid-credentials}))))]
+        (.credentialsProvider builder (StaticCredentialsProvider/create credentials))))
+    (dynamodb-request (.build builder))))
 
 (defn table-exists?
   [^DynamoDbClient client ^String table-name]
-  (try
-    (let [^DescribeTableRequest request (-> (DescribeTableRequest/builder)
-                                            (.tableName table-name)
-                                            .build)]
-      (= ^String (.tableStatusAsString ^TableDescription (.table ^DescribeTableResponse (.describeTable client request))) "ACTIVE"))
-    (catch ResourceNotFoundException _
-      false)))
+  (dynamodb-request
+   (try
+     (let [^DescribeTableRequest request (-> (DescribeTableRequest/builder)
+                                             (.tableName table-name)
+                                             .build)]
+       (= ^String (.tableStatusAsString ^TableDescription (.table ^DescribeTableResponse (.describeTable client request))) "ACTIVE"))
+     (catch ResourceNotFoundException _
+       false))))
 
 (defn create-dynamodb-table
   [^DynamoDbClient client table-name {:keys [read-capacity write-capacity]}]
@@ -129,7 +152,7 @@
 
         ^CreateTableRequest create-table-request
         (.build create-table-request-builder)]
-    (.createTable client create-table-request)
+    (dynamodb-request (.createTable client create-table-request))
     (while (not (table-exists? client table-name))
       (Thread/sleep 2000))))
 
@@ -138,7 +161,11 @@
   (let [^DeleteTableRequest request (-> (DeleteTableRequest/builder)
                                         (.tableName table-name)
                                         .build)]
-    (.deleteTable client request)))
+    (dynamodb-request
+     (try
+       (.deleteTable client request)
+       (catch ResourceNotFoundException _
+         nil)))))
 
 (defn ^PutItemResponse put-item
   [^DynamoDbClient client ^String table-name ^HashMap item]
@@ -146,7 +173,7 @@
                                     (.tableName table-name)
                                     (.item item)
                                     .build)]
-    (.putItem client request)))
+    (dynamodb-request (.putItem client request))))
 
 (defn ^TransactWriteItemsResponse transact-write-items
   "Execute multiple write operations in a single, atomic transaction.
@@ -155,7 +182,7 @@
   (let [^TransactWriteItemsRequest request (-> (TransactWriteItemsRequest/builder)
                                                (.transactItems transact-items)
                                                .build)]
-    (.transactWriteItems client request)))
+    (dynamodb-request (.transactWriteItems client request))))
 
 (defn ^Map get-item
   [^DynamoDbClient client ^String table-name ^HashMap key ^java.lang.Boolean consistent-read?]
@@ -165,8 +192,9 @@
                                     (.tableName table-name)
                                     (.key key)
                                     (.consistentRead consistent-read?)
-                                    .build)]
-    (into {} (.item (.getItem client request)))))
+                                    .build)
+        ^GetItemResponse response (dynamodb-request (.getItem client request))]
+    (into {} (.item response))))
 
 (defn ^DeleteItemResponse delete-item
   [^DynamoDbClient client ^String table-name ^HashMap key]
@@ -174,7 +202,7 @@
                                        (.tableName table-name)
                                        (.key key)
                                        .build)]
-    (.deleteItem client request)))
+    (dynamodb-request (.deleteItem client request))))
 
 (defn ^ScanResponse scan-table
   ([client table-name] (scan-table client table-name nil))
@@ -183,7 +211,7 @@
    (let [request (-> (cond-> (-> (ScanRequest/builder) (.tableName table-name) (.consistentRead (boolean consistent-read?)))
                        (seq start-key) (.exclusiveStartKey ^Map start-key))
                      .build)]
-     (.scan client ^ScanRequest request))))
+     (dynamodb-request (.scan client ^ScanRequest request)))))
 
 (defn- batch-read-backoff!
   [attempt]
@@ -215,7 +243,7 @@
          (let [request (-> (BatchGetItemRequest/builder)
                            (.requestItems ^Map pending)
                            .build)
-               ^BatchGetItemResponse response (.batchGetItem client ^BatchGetItemRequest request)
+               ^BatchGetItemResponse response (dynamodb-request (.batchGetItem client ^BatchGetItemRequest request))
                items (into items (get (.responses response) table-name))
                remaining (.unprocessedKeys response)]
            (if (empty? remaining)
@@ -264,10 +292,10 @@
   [^DynamoDbClient client ^String table-name acc chunk]
   (loop [pending (vec chunk) attempt 0 acc acc]
     (let [response (try
-                     (.batchWriteItem client ^BatchWriteItemRequest
-                                      (-> (BatchWriteItemRequest/builder)
-                                          (.requestItems ^Map (delete-requests table-name pending))
-                                          .build))
+                     (let [^BatchWriteItemRequest request (-> (BatchWriteItemRequest/builder)
+                                                              (.requestItems ^Map (delete-requests table-name pending))
+                                                              .build)]
+                       (dynamodb-request (.batchWriteItem client request)))
                      (catch Exception e e))]
       (if (instance? Exception response)
         (if (empty? (:deleted acc))
@@ -339,7 +367,7 @@
                                 (.expressionAttributeNames ^Map {"#k" "Key"}))
                       cursor (.exclusiveStartKey ^Map {"Key" (layout/string-attr cursor)}))
                     .build)
-        ^ScanResponse response (.scan client ^ScanRequest request)
+        ^ScanResponse response (dynamodb-request (.scan client ^ScanRequest request))
         next-key (.lastEvaluatedKey response)]
     {:keys (into [] (comp (map #(layout/string-of (get % "Key")))
                           (remove layout/fragment-key?))
@@ -364,7 +392,8 @@
                              (-> (WriteRequest/builder) (.putRequest put) .build))) items)]
       (loop [pending {table requests} attempt 0]
         (let [request (-> (BatchWriteItemRequest/builder) (.requestItems ^Map pending) .build)
-              remaining (.unprocessedItems (.batchWriteItem client ^BatchWriteItemRequest request))]
+              ^BatchWriteItemResponse response (dynamodb-request (.batchWriteItem client ^BatchWriteItemRequest request))
+              remaining (.unprocessedItems response)]
           (when (seq remaining)
             (if (>= attempt 8)
               (throw (ex-info "DynamoDB fragment write retries exhausted"
@@ -456,11 +485,12 @@
                                        builder
                                        (HashMap. {":m" (attribute-value-b expected-meta)})))
                                     .build)]
-    (try
-      (.putItem client request)
-      true
-      (catch ConditionalCheckFailedException _
-        false))))
+    (dynamodb-request
+     (try
+       (.putItem client request)
+       true
+       (catch ConditionalCheckFailedException _
+         false)))))
 
 (defrecord DynamoDBBlob
            [table ^String key data ^clojure.lang.Atom fetched-object]
@@ -673,11 +703,9 @@
     [_ env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try-
-                 (try
-                   (delete-dynamodb-table client table)
+                 (if (delete-dynamodb-table client table)
                    (log/info :konserve.dynamodb/store-deleted "DynamoDB store deleted.")
-                   (catch ResourceNotFoundException _
-                     (log/info :konserve.dynamodb/table-not-found "DynamoDB table does not exist."))))))
+                   (log/info :konserve.dynamodb/table-not-found "DynamoDB table does not exist.")))))
 
   (-migratable
     [_ _key _store-key env]
@@ -733,7 +761,7 @@
                        results)
             ;; Handle any transaction errors
                      (catch Exception e
-                       (log/warn :konserve.dynamodb/transact-write-failed {:message (.getMessage e)})
+                       (log/warn :konserve.dynamodb/transact-write-failed "DynamoDB TransactWriteItems failed.")
                        (throw (ex-info "DynamoDB TransactWriteItems failed"
                                        {:type :konserve.dynamodb/transaction-failed
                                         :reason "Transaction failed"}
@@ -777,7 +805,7 @@
                          ;; Return map showing which keys existed
                          (into {} (map (fn [k] [k (contains? existing-keys k)])) unique-keys))
                        (catch Exception e
-                         (log/warn :konserve.dynamodb/transact-delete-failed {:message (.getMessage e)})
+                         (log/warn :konserve.dynamodb/transact-delete-failed "DynamoDB TransactWriteItems (delete) failed.")
                          (throw (ex-info "DynamoDB TransactWriteItems (delete) failed"
                                          {:type :konserve.dynamodb/transaction-failed
                                           :reason "Transaction failed"}
@@ -834,7 +862,7 @@
                                    found-items)
                            {}))
                        (catch Exception e
-                         (log/warn :konserve.dynamodb/batch-get-failed {:message (.getMessage e)})
+                         (log/warn :konserve.dynamodb/batch-get-failed "DynamoDB BatchGetItem failed.")
                          (throw (ex-info "DynamoDB BatchGetItem failed"
                                          (merge {:type :konserve.dynamodb/batch-read-failed}
                                                 (ex-data e))
@@ -882,7 +910,7 @@
                                           :in-place? true
                                           :no-backup? true
                                           :lock-blob? true}
-                                         (:config params)))
+                                         (store/wrap-credentials (:config params))))
                    normalize-store-config
                    (update-in [:config :encoding]
                               #(merge {:serializer :FressianSerializer} %)))]
@@ -959,15 +987,16 @@
 ;; Multimethod Registration for konserve.store dispatch
 ;; =============================================================================
 
+(defmethod store/-secret-aware? :dynamodb [_] true)
+
 (defmethod store/-connect-store :dynamodb
-  [{:keys [region table access-key secret consistent-read?] :as config} opts]
+  [{:keys [region table] :as config} opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
-               (let [dynamodb-spec (dissoc config :backend)
-                     exists (store-exists? dynamodb-spec :opts opts)]
-                 (when-not (if (:sync? opts) exists (<!! exists))
+               (let [dynamodb-spec (dissoc config :backend)]
+                 (when-not (store-exists? dynamodb-spec)
                    (throw (ex-info (str "DynamoDB table does not exist: " table)
-                                   {:table table :region region :config config})))
+                                   {:table table :region region})))
                  (connect-store dynamodb-spec :opts (assoc opts :sync? true) :config (:config config))))))
 
 (defmethod store/-create-store :dynamodb
@@ -979,7 +1008,7 @@
                      exists (table-exists? client table)]
                  (when exists
                    (throw (ex-info (str "DynamoDB table already exists: " table)
-                                   {:table table :region region :config config})))
+                                   {:table table :region region})))
                  ;; Create the table
                  (create-dynamodb-table client table {:read-capacity (or read-capacity 5)
                                                       :write-capacity (or write-capacity 5)})
