@@ -1,14 +1,18 @@
 (ns konserve-dynamodb.core-test
   (:require
    [clojure.core.async :refer [<!!]]
+   [clojure.string :as str]
    [clojure.test :refer [deftest testing is]]
    [konserve-dynamodb.core :as dynamo]
    [konserve.impl.storage-layout :as sl]
+   [konserve.secret :as secret]
    [konserve.store :as store]
    [konserve.core :as k]
    [konserve.compliance-test :refer [compliance-test
                                      conditional-write-compliance-test]])
-  (:import [java.util UUID]))
+  (:import [java.util UUID]
+           [software.amazon.awssdk.auth.credentials AwsCredentialsProvider AwsSessionCredentials]
+           [software.amazon.awssdk.services.dynamodb.model DynamoDbException PutItemRequest]))
 
 ;; Local DynamoDB configuration (docker run -p 8000:8000 amazon/dynamodb-local)
 ;; Or use: docker-compose up -d
@@ -20,6 +24,64 @@
    :secret "dummy"
    :id (UUID/randomUUID)  ; Unique store identifier
    })
+
+(deftest dynamodb-secret-credentials-test
+  (is (true? (store/-secret-aware? :dynamodb)))
+  (let [opts {:sync? true}
+        credentials {:access-key "localCredentialAccessKey"
+                     :secret "local-credential-secret"
+                     :session-token "local-credential-session-token"}]
+    (doseq [[label wrap] [["literal" secret/secret]
+                          ["reference" #(secret/ref (constantly %))]
+                          ["plain" identity]]]
+      (testing label
+        (let [id (UUID/randomUUID)
+              calls (atom 0)
+              spec (merge dynamodb-spec
+                          {:backend :dynamodb :id id
+                           :table (str "konserve-dynamodb-credentials-" id)
+                           :config {:credentials (wrap (:secret credentials))}}
+                          (update-vals credentials wrap))
+              spec (if (= label "reference")
+                     (assoc spec :secret (secret/from-fn #(do (swap! calls inc) (:secret credentials))))
+                     spec)]
+          (try
+            (let [st (store/create-store spec opts)]
+              (try
+                (k/assoc st :value {:n 42} opts)
+                (finally (store/release-store spec st opts))))
+            (let [st (store/connect-store spec opts)]
+              (try
+                (when (= label "reference") (is (= 2 @calls)))
+                (is (= {:n 42} (k/get st :value nil opts)))
+                (is (secret/credential? (get-in st [:config :credentials])))
+                (is (= id (:id (store/store-config st))))
+                (doseq [credential (vals credentials)]
+                  (is (not (str/includes? (pr-str st) credential))))
+                (finally (store/release-store spec st opts))))
+            (let [e (try (store/-create-store spec opts) nil (catch Exception e e))]
+              (is (str/includes? (or (ex-message e) "") "already exists"))
+              (is (= {:table (:table spec) :region (:region spec)} (ex-data e))))
+            (finally (store/delete-store spec opts)))
+          (let [e (try (store/-connect-store spec opts) nil (catch Exception e e))]
+            (is (str/includes? (or (ex-message e) "") "does not exist"))
+            (is (= {:table (:table spec) :region (:region spec)} (ex-data e)))
+            (doseq [credential (vals credentials)]
+              (is (not (str/includes? (pr-str [(ex-message e) (ex-data e)]) credential))))))))))
+
+(deftest dynamodb-client-session-credentials-test
+  (let [token "local-credential-session-token"
+        spec (assoc dynamodb-spec :session-token (secret/ref (constantly token)))
+        other-secret "another-local-credential-secret"]
+    (with-open [client (dynamo/dynamodb-client spec)
+                other (dynamo/dynamodb-client (assoc spec :secret (secret/secret other-secret)))]
+      (let [^AwsCredentialsProvider provider (.credentialsProvider (.serviceClientConfiguration client))
+            ^AwsCredentialsProvider other-provider (.credentialsProvider (.serviceClientConfiguration other))
+            ^AwsSessionCredentials credentials (.resolveCredentials provider)]
+        (is (= token (.sessionToken credentials)))
+        (is (= (:secret spec) (.secretAccessKey credentials)))
+        (is (= other-secret (.secretAccessKey (.resolveCredentials other-provider))))
+        (is (not (identical? client other)))))))
 
 (deftest dynamodb-compliance-sync-test
   (let [spec (assoc dynamodb-spec :backend :dynamodb :table "konserve-dynamodb-sync-test")]
@@ -181,9 +243,12 @@
         max-value (- (* 400 1024) 12)]
     (try
       (is (some? (dynamo/put-item client (:table spec) (item max-value))))
-      (is (thrown-with-msg? software.amazon.awssdk.services.dynamodb.model.DynamoDbException
+      (is (thrown-with-msg? DynamoDbException
                             #"(?i)size"
-                            (dynamo/put-item client (:table spec) (item (inc max-value)))))
+                            (.putItem client (-> (PutItemRequest/builder)
+                                                 (.tableName (:table spec))
+                                                 (.item (item (inc max-value)))
+                                                 .build))))
       (finally
         (dynamo/release st {:sync? true})
         (store/delete-store spec {:sync? true})))))
