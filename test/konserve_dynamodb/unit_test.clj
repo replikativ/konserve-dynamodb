@@ -48,6 +48,22 @@
         (is (nil? (ex-cause e)))
         (is (not (str/includes? (pr-str [(ex-message e) (ex-data e) e]) token)))))))
 
+(deftest temporary-clients-are-closed
+  (let [closed (atom 0)
+        client (fake-client (fn [method _]
+                              (when (= "close" method) (swap! closed inc))
+                              nil))
+        spec {:backend :dynamodb :id (UUID/randomUUID) :table "test"}]
+    (with-redefs [dynamo/dynamodb-client (constantly client)
+                  dynamo/table-exists? (constantly false)
+                  dynamo/delete-dynamodb-table (constantly false)]
+      (is (false? (store/store-exists? spec {:sync? true})))
+      (is (= 1 @closed))
+      (<!! (store/delete-store spec {:sync? false}))
+      (is (= 2 @closed))
+      (is (thrown? clojure.lang.ExceptionInfo (store/connect-store spec {:sync? true})))
+      (is (= 3 @closed)))))
+
 (deftest get-item-distinguishes-missing-and-failed
   (let [failure (ex-info "network failure" {:sentinel true})
         key (HashMap. (key-item "a"))]

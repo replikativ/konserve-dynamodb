@@ -36,24 +36,29 @@
                           ["plain" identity]]]
       (testing label
         (let [id (UUID/randomUUID)
+              calls (atom 0)
               spec (merge dynamodb-spec
                           {:backend :dynamodb :id id
                            :table (str "konserve-dynamodb-credentials-" id)
                            :config {:credentials (wrap (:secret credentials))}}
-                          (update-vals credentials wrap))]
+                          (update-vals credentials wrap))
+              spec (if (= label "reference")
+                     (assoc spec :secret (secret/from-fn #(do (swap! calls inc) (:secret credentials))))
+                     spec)]
           (try
             (let [st (store/create-store spec opts)]
               (try
                 (k/assoc st :value {:n 42} opts)
-                (finally (dynamo/release st opts))))
+                (finally (store/release-store spec st opts))))
             (let [st (store/connect-store spec opts)]
               (try
+                (when (= label "reference") (is (= 2 @calls)))
                 (is (= {:n 42} (k/get st :value nil opts)))
                 (is (secret/credential? (get-in st [:config :credentials])))
                 (is (= id (:id (store/store-config st))))
                 (doseq [credential (vals credentials)]
                   (is (not (str/includes? (pr-str st) credential))))
-                (finally (dynamo/release st opts))))
+                (finally (store/release-store spec st opts))))
             (let [e (try (store/-create-store spec opts) nil (catch Exception e e))]
               (is (str/includes? (or (ex-message e) "") "already exists"))
               (is (= {:table (:table spec) :region (:region spec)} (ex-data e))))

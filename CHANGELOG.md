@@ -26,7 +26,7 @@ All notable, user-visible changes to konserve-dynamodb are documented here.
   optional `:session-token` accept `konserve.secret/secret`,
   `konserve.secret/ref`, and plain strings. Credentials are revealed when the
   AWS client is built. Store diagnostics omit connection configs and raw SDK
-  errors. Requires konserve with `konserve.secret` (replikativ/konserve#216).
+  errors. Requires Konserve 0.9.417.
 - **Paged key listing and native batch deletion for GC sweeps.** The DynamoDB backing
   implements konserve's `PKeyPageBackingStore` (one `Scan` page at a time, key
   attribute only, the last key as cursor) and `PBatchDeleteBackingStore`

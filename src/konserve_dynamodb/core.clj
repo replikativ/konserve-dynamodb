@@ -13,7 +13,7 @@
    [konserve.utils :refer [async+sync *default-sync-translation*]]
    [konserve.secret :as secret]
    [konserve.store :as store]
-   [superv.async :refer [go-try-]]
+   [superv.async :refer [go-try- <?-]]
    [replikativ.logging :as log])
   (:import
    (java.io ByteArrayInputStream)
@@ -483,7 +483,7 @@
                                       builder
                                       (.expressionAttributeValues
                                        builder
-                                       (HashMap. {":m" (attribute-value-b expected-meta)})))
+                                       (doto (HashMap.) (.put ":m" (attribute-value-b expected-meta)))))
                                     .build)]
     (dynamodb-request
      (try
@@ -875,14 +875,11 @@
 (extend-type DynamoDBStore
   PReadMissSafe)
 
-(defn connect-store
-  [dynamodb-spec & {:keys [opts]
-                    :as params}]
+(defn- open-store [dynamodb-spec client {:keys [opts] :as params}]
   (let [overflow-write? (get dynamodb-spec :overflow-write? false)
         _ (when-not (boolean? overflow-write?)
             (throw (ex-info ":overflow-write? must be boolean" {:overflow-write? overflow-write?})))
         complete-opts (merge {:sync? true :read-capacity 5 :write-capacity 5} opts)
-        ^DynamoDbClient client (dynamodb-client dynamodb-spec)
         ^String table-name (:table dynamodb-spec)
         ^java.lang.Boolean consistent-read? (or (:consistent-read? dynamodb-spec) false)
         backing (assoc (DynamoDBStore. client table-name consistent-read? (atom {}))
@@ -916,23 +913,38 @@
                               #(merge {:serializer :FressianSerializer} %)))]
     (connect-default-store backing config)))
 
+(defn- close-client! [^DynamoDbClient client]
+  ;; Cleanup must preserve the original request error.
+  (try (.close client)
+       (catch Exception _
+         (log/warn :konserve.dynamodb/client-close-failed "Could not close DynamoDB client."))))
+
+(defn connect-store [spec & {:keys [opts] :as params}]
+  (async+sync (get opts :sync? true) *default-sync-translation*
+              (go-try-
+               (let [client (dynamodb-client spec)]
+                 (try
+                   (<?- (open-store spec client params))
+                   (catch Throwable e
+                     (close-client! client)
+                     (throw e)))))))
+
 (defn delete-store
-  [dynamodb-spec & {:keys [opts]}]
-  (let [complete-opts (merge {:sync? true} opts)
-        backing (DynamoDBStore. (dynamodb-client dynamodb-spec)
-                                (:table dynamodb-spec)
-                                (or (:consistent-read? dynamodb-spec) false)
-                                (atom {}))]
-    (-delete-store backing complete-opts)))
+  [{:keys [table] :as spec} & {:keys [opts]}]
+  (async+sync (get opts :sync? true) *default-sync-translation*
+              (go-try-
+               (let [client (dynamodb-client spec)]
+                 (try
+                   (-delete-store (DynamoDBStore. client table false (atom {})) {:sync? true})
+                   (finally (close-client! client)))))))
 
 (defn store-exists?
-  [dynamodb-spec & {:keys [opts]}]
-  (let [complete-opts (merge {:sync? true} opts)
-        backing (DynamoDBStore. (dynamodb-client dynamodb-spec)
-                                (:table dynamodb-spec)
-                                (or (:consistent-read? dynamodb-spec) false)
-                                (atom {}))]
-    (konserve.impl.storage-layout/-store-exists? backing complete-opts)))
+  [{:keys [table] :as spec} & {:keys [opts]}]
+  (async+sync (get opts :sync? true) *default-sync-translation*
+              (go-try-
+               (let [client (dynamodb-client spec)]
+                 (try (table-exists? client table)
+                      (finally (close-client! client)))))))
 
 (defn release
   "Release the store connection."
@@ -989,46 +1001,41 @@
 
 (defmethod store/-secret-aware? :dynamodb [_] true)
 
+(defn- open-checked [{:keys [region table read-capacity write-capacity] :as spec} opts create?]
+  ;; Use the same client for the table check and the returned store. A
+  ;; deferred credential may change between two calls to its provider.
+  (let [^DynamoDbClient client (dynamodb-client spec)]
+    (try
+      (let [exists? (table-exists? client table)]
+        (when (= create? exists?)
+          (throw (ex-info (str "DynamoDB table " (if create? "already exists: " "does not exist: ") table)
+                          {:table table :region region})))
+        (when create?
+          (create-dynamodb-table client table {:read-capacity (or read-capacity 5)
+                                               :write-capacity (or write-capacity 5)}))
+        (open-store spec client {:opts (assoc opts :sync? true) :config (:config spec)}))
+      (catch Throwable e
+        (close-client! client)
+        (throw e)))))
+
 (defmethod store/-connect-store :dynamodb
-  [{:keys [region table] :as config} opts]
+  [config opts]
   (async+sync (:sync? opts) *default-sync-translation*
-              (go-try-
-               (let [dynamodb-spec (dissoc config :backend)]
-                 (when-not (store-exists? dynamodb-spec)
-                   (throw (ex-info (str "DynamoDB table does not exist: " table)
-                                   {:table table :region region})))
-                 (connect-store dynamodb-spec :opts (assoc opts :sync? true) :config (:config config))))))
+              (go-try- (open-checked config opts false))))
 
 (defmethod store/-create-store :dynamodb
-  [{:keys [region table read-capacity write-capacity] :as config} opts]
+  [config opts]
   (async+sync (:sync? opts) *default-sync-translation*
-              (go-try-
-               (let [dynamodb-spec (dissoc config :backend)
-                     client (dynamodb-client dynamodb-spec)
-                     exists (table-exists? client table)]
-                 (when exists
-                   (throw (ex-info (str "DynamoDB table already exists: " table)
-                                   {:table table :region region})))
-                 ;; Create the table
-                 (create-dynamodb-table client table {:read-capacity (or read-capacity 5)
-                                                      :write-capacity (or write-capacity 5)})
-                 (connect-store dynamodb-spec :opts (assoc opts :sync? true) :config (:config config))))))
+              (go-try- (open-checked config opts true))))
 
 (defmethod store/-store-exists? :dynamodb
-  [{:keys [region table] :as config} opts]
-  (async+sync (:sync? opts) *default-sync-translation*
-              (go-try-
-               (let [dynamodb-spec (dissoc config :backend)]
-                 (store-exists? dynamodb-spec)))))
+  [config opts]
+  (store-exists? config :opts (merge {:sync? false} opts)))
 
 (defmethod store/-delete-store :dynamodb
-  [{:keys [region table] :as config} opts]
-  (async+sync (:sync? opts) *default-sync-translation*
-              (go-try-
-               (let [dynamodb-spec (dissoc config :backend)]
-                 (delete-store dynamodb-spec)))))
+  [config opts]
+  (delete-store config :opts (merge {:sync? false} opts)))
 
 (defmethod store/-release-store :dynamodb
-  [_config _store opts]
-  ;; DynamoDB doesn't require explicit release, return proper async type
-  (if (:sync? opts) nil (go-try- nil)))
+  [_config store opts]
+  (release store opts))
