@@ -112,12 +112,9 @@
             _ (k/assoc st young 1 sync-opts)
             pages (atom 0)
             scan-key-page dynamo/scan-key-page
-            batch-delete-items! dynamo/batch-delete-items!
-            batch-deletes (atom 0)
             deleted (with-redefs [;; -keys pages through scan-table: a full listing fails.
                                   dynamo/scan-table (fn [& _] (throw (ex-info "full listing" {})))
-                                  dynamo/scan-key-page (fn [& args] (swap! pages inc) (apply scan-key-page args))
-                                  dynamo/batch-delete-items! (fn [& args] (swap! batch-deletes inc) (apply batch-delete-items! args))]
+                                  dynamo/scan-key-page (fn [& args] (swap! pages inc) (apply scan-key-page args))]
                       (if sync?
                         (gc/sweep! st live cutoff 4 {:sync? true :page-size 3})
                         (let [r (<!! (gc/sweep! st live cutoff 4 {:page-size 3}))]
@@ -125,10 +122,9 @@
                           r)))]
         (is (= dead deleted) "exactly the unreachable keys older than the cutoff")
         (is (<= 7 @pages) "21 keys at 3 per page")
-        (is (pos? @batch-deletes) "deleted through the native batch")
         (is (= (conj live young) (set (map :key (k/keys st sync-opts)))))
         (is (= (count (conj live young)) (count (sl/-keys backing sync-opts))))))))
 
-(deftest sweep-pages-and-batch-deletes
+(deftest sweep-pages
   (testing "sync" (sweep-test true))
   (testing "async" (sweep-test false)))

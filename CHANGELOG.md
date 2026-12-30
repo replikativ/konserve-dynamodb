@@ -5,6 +5,10 @@ All notable, user-visible changes to konserve-dynamodb are documented here.
 ## Unreleased
 
 ### Changed
+- The read of a conditional write is strongly consistent, also with
+  `:consistent-read? false`: a stale read refused writes that were not in conflict.
+- `DynamoDBStore` has no `read-cache` field any more. What a conditional operation
+  read is kept with that operation (konserve's `:fence-cell`).
 - **X-Ray is no longer a dependency.** `aws-xray-recorder-sdk-aws-sdk-v2` was
   declared but never used, and it put AWS SDK v1, Jackson 2.12 and ion-java 1.0.2
   (CVE-2024-21634) on every consumer's classpath. The `:x-ray?` key shown in the
@@ -22,6 +26,12 @@ All notable, user-visible changes to konserve-dynamodb are documented here.
   transaction; with overflow writes enabled the largest move out until it does.
 
 ### Added
+- **Conditional deletes (`k/dissoc` with `:expected-revision`).** The backing
+  implements konserve's `PConditionalDeleteBackingStore` with a `DeleteItem` whose
+  `ConditionExpression` compares the item's metadata. `konserve.gc/sweep!` uses it:
+  a key rewritten after it was listed is kept, and each key with a revision is
+  deleted on its own (a `GetItem` and a `DeleteItem`) instead of in a batch.
+  Requires konserve `0.9.429`.
 - **Secret-wrapped DynamoDB credentials.** `:access-key`, `:secret`, and the
   optional `:session-token` accept `konserve.secret/secret`,
   `konserve.secret/ref`, and plain strings. Credentials are revealed when the
