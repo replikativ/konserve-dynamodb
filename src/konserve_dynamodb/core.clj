@@ -837,6 +837,7 @@
 
   ;; Leaves the fragments of an overflowing value in place, as every deletion does.
   PConditionalDeleteBackingStore
+  (-conditional-delete? [_] true)
   (-delete-blob-if-unchanged
     [_ store-key env]
     (async+sync (:sync? env) *default-sync-translation*

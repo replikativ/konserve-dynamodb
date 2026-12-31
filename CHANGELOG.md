@@ -31,7 +31,7 @@ All notable, user-visible changes to konserve-dynamodb are documented here.
   `ConditionExpression` compares the item's metadata. `konserve.gc/sweep!` uses it:
   a key rewritten after it was listed is kept, and each key with a revision is
   deleted on its own (a `GetItem` and a `DeleteItem`) instead of in a batch.
-  Requires konserve `0.9.429`.
+  Requires konserve `0.9.430`.
 - **Secret-wrapped DynamoDB credentials.** `:access-key`, `:secret`, and the
   optional `:session-token` accept `konserve.secret/secret`,
   `konserve.secret/ref`, and plain strings. Credentials are revealed when the
