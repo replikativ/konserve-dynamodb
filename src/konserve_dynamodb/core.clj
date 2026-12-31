@@ -4,11 +4,12 @@
    [clojure.core.async :as async]
    [konserve.protocols :as protocols]
    [konserve-dynamodb.layout :as layout]
-   [konserve.impl.defaults :refer [connect-default-store normalize-store-config]]
+   [konserve.impl.defaults :refer [absent connect-default-store normalize-store-config]]
    [konserve.impl.storage-layout :refer [PBackingStore PBackingBlob PBackingLock
                                          PMultiWriteBackingStore PMultiReadBackingStore
                                          PReadMissSafe store-key-not-found-ex
                                          PBatchDeleteBackingStore PKeyPageBackingStore
+                                         PConditionalDeleteBackingStore
                                          -delete-store]]
    [konserve.utils :refer [async+sync *default-sync-translation*]]
    [konserve.secret :as secret]
@@ -59,6 +60,7 @@
     ConditionalCheckFailedException
     PutItemResponse
     ResourceNotFoundException
+    ReturnValuesOnConditionCheckFailure
     ScalarAttributeType
     ScanRequest
     ScanResponse
@@ -492,6 +494,30 @@
        (catch ConditionalCheckFailedException _
          false)))))
 
+(defn delete-item-conditional
+  "DeleteItem only if the stored `Meta` attribute is still `expected-meta`, the
+   condition of `put-item-conditional`. Returns `:deleted`, `:changed`, or
+   `:absent` when the refusal carried no item, which means that there is none.
+
+   When the SDK retries a request whose answer was lost, the first try may have
+   deleted the item. That answers `:absent`: it is gone, and by whom is unknown."
+  [^DynamoDbClient client ^String table-name ^Map key expected-meta]
+  (let [^DeleteItemRequest request (-> (DeleteItemRequest/builder)
+                                       (.tableName table-name)
+                                       (.key key)
+                                       (.expressionAttributeNames ^Map {"#m" "Meta"})
+                                       (.expressionAttributeValues ^Map {":m" (attribute-value-b expected-meta)})
+                                       (.conditionExpression "#m = :m")
+                                       (.returnValuesOnConditionCheckFailure
+                                        ReturnValuesOnConditionCheckFailure/ALL_OLD)
+                                       .build)]
+    (dynamodb-request
+     (try
+       (.deleteItem client request)
+       :deleted
+       (catch ConditionalCheckFailedException e
+         (if (.hasItem e) :changed :absent))))))
+
 (defrecord DynamoDBBlob
            [table ^String key data ^clojure.lang.Atom fetched-object]
 
@@ -513,25 +539,21 @@
                                ;; is the half no counter can do. Both together are
                                ;; the compare-and-set.
                                ;;
-                               ;; What was read is remembered by `-read-header` and
-                               ;; looked up here, because `-sync` runs on a DIFFERENT
-                               ;; blob record than the read did — `update-blob`
-                               ;; creates its own. No entry means no read happened,
-                               ;; which for a fenced write is create-if-absent.
-                               (let [cache (:read-cache table)
-                                     expected (get @cache key ::absent)]
-                                 (try
-                                   (stage-fragments! (:client table) (:table table) [plan])
-                                   (when-not (put-item-conditional (:client table) (:table table)
-                                                                   item expected)
-                                     (throw (ex-info (str "Conditional write rejected: the stored item is not "
-                                                          "the one this write was derived from.")
-                                                     {:type :konserve/revision-mismatch
-                                                      :key key
-                                                      :expected expected-revision})))
-                                   (finally
-                                     ;; Whatever happened, this read is spent.
-                                     (swap! cache dissoc key))))
+                               ;; What was read is in the operation's `:fence-cell`,
+                               ;; put there by `-read-header`, because `-sync` runs on
+                               ;; a DIFFERENT blob record than the read did —
+                               ;; `update-blob` creates its own. An empty cell means no
+                               ;; read happened, which for a fenced write is
+                               ;; create-if-absent.
+                               (do
+                                 (stage-fragments! (:client table) (:table table) [plan])
+                                 (when-not (put-item-conditional (:client table) (:table table) item
+                                                                 (or @(:fence-cell env) ::absent))
+                                   (throw (ex-info (str "Conditional write rejected: the stored item is not "
+                                                        "the one this write was derived from.")
+                                                   {:type :konserve/revision-mismatch
+                                                    :key key
+                                                    :expected expected-revision}))))
                                (do
                                  (stage-fragments! (:client table) (:table table) [plan])
                                  (put-item (:client table) (:table table) item)))
@@ -555,7 +577,10 @@
                    (reset! fetched-object (get-item (:client table)
                                                     (:table table)
                                                     (hash-map "Key" (attribute-value-s key))
-                                                    (:consistent-read? table))))
+                                                    ;; A conditional operation must not take a stale
+                                                    ;; miss for a key that is gone.
+                                                    (or (some? (:fence-cell env))
+                                                        (:consistent-read? table)))))
                  (when (contains? @fetched-object "Format")
                    (swap! fetched-object #(hydrate-item (:client table) (:table table) %)))
                  (let [^Map fetched-obj @fetched-object
@@ -565,14 +590,13 @@
                    ;; read-first path converts it to the caller's :not-found.
                    (when (nil? attr-value)
                      (throw (store-key-not-found-ex key)))
-                   ;; Remember the META for a fenced `-sync`, and only for one. The
-                   ;; read preceding a conditional write carries `:expected-revision`
-                   ;; in its env, so we can tell — caching on every read would hold
-                   ;; metadata for every key a store ever touched.
-                   (when (:expected-revision env)
+                   ;; Remember the META for a conditional write or delete. konserve
+                   ;; puts the cell into the env of such an operation only, and it
+                   ;; lives as long as that operation.
+                   (when-let [cell (:fence-cell env)]
                      (when-let [^AttributeValue m (or (get @fetched-object ::condition-meta)
                                                       (get @fetched-object "Meta"))]
-                       (swap! (:read-cache table) assoc key (.asByteArray ^SdkBytes (.b m)))))
+                       (reset! cell (.asByteArray ^SdkBytes (.b m)))))
                    (.asByteArray ^SdkBytes (.b attr-value))))))
 
   (-read-meta
@@ -633,7 +657,7 @@
     (if (:sync? env) nil (go-try- nil))))
 
 (defrecord DynamoDBStore
-           [^DynamoDbClient client ^String table ^java.lang.Boolean consistent-read? read-cache]
+           [^DynamoDbClient client ^String table ^java.lang.Boolean consistent-read?]
 
   ;; DynamoDB evaluates the condition — see `put-item-conditional` — so konserve
   ;; adds no mechanism of its own: no sidecar blob, no lock it would take.
@@ -811,6 +835,22 @@
                                           :reason "Transaction failed"}
                                          e)))))))))
 
+  ;; Leaves the fragments of an overflowing value in place, as every deletion does.
+  PConditionalDeleteBackingStore
+  (-delete-blob-if-unchanged
+    [_ store-key env]
+    (async+sync (:sync? env) *default-sync-translation*
+                (go-try-
+                 (let [result (delete-item-conditional client table {"Key" (attribute-value-s store-key)}
+                                                       @(:fence-cell env))]
+                   (when-not (= :deleted result)
+                     (throw (ex-info (str "Conditional delete rejected: the stored item is not "
+                                          "the one this delete was derived from.")
+                                     (cond-> {:type :konserve/revision-mismatch
+                                              :key store-key
+                                              :expected (:expected-revision env)}
+                                       (= :absent result) (assoc :actual absent)))))))))
+
   ;; Non-atomic deletion for `k/batch-dissoc` and `konserve.gc/sweep!`. Without it
   ;; konserve would fall back to the atomic multi-delete above in chunks of 100:
   ;; a transaction costs twice the write capacity, is cancelled whole by one
@@ -882,7 +922,7 @@
         complete-opts (merge {:sync? true :read-capacity 5 :write-capacity 5} opts)
         ^String table-name (:table dynamodb-spec)
         ^java.lang.Boolean consistent-read? (or (:consistent-read? dynamodb-spec) false)
-        backing (assoc (DynamoDBStore. client table-name consistent-read? (atom {}))
+        backing (assoc (DynamoDBStore. client table-name consistent-read?)
                        :konserve/max-multi-write-items 100
                        :overflow-write? overflow-write?)
         config (merge {:opts               complete-opts
@@ -935,7 +975,7 @@
               (go-try-
                (let [client (dynamodb-client spec)]
                  (try
-                   (-delete-store (DynamoDBStore. client table false (atom {})) {:sync? true})
+                   (-delete-store (DynamoDBStore. client table false) {:sync? true})
                    (finally (close-client! client)))))))
 
 (defn store-exists?

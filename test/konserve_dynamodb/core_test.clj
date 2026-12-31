@@ -110,10 +110,52 @@
         (try
           (is (= :global (k/conditional-write-domain st))
               "DynamoDB evaluates the condition atomically with the write")
+          (is (k/conditional-dissoc? st) "the contract must not pass by refusing deletes")
           (conditional-write-compliance-test st)
           (finally
             (dynamo/release st {:sync? true})
             (store/delete-store spec {:sync? true})))))))
+
+(deftest dynamodb-conditional-delete-race-test
+  (testing "another writer replaces the key after konserve read it for a conditional
+            delete and before DynamoDB deletes: the newer value survives. konserve's
+            own check has passed by then, so only the condition of the request can
+            refuse. The large value is stored as fragments with a manifest."
+    (let [spec (assoc dynamodb-spec :backend :dynamodb :table "konserve-dynamodb-delete-race-test"
+                      :overflow-write? true)
+          _ (try (store/delete-store spec {:sync? true}) (catch Exception _))
+          st (store/create-store spec {:sync? true})
+          other (store/connect-store spec {:sync? true})
+          delete-item-conditional dynamo/delete-item-conditional
+          large (apply str (repeat (* 500 1024) "x"))]
+      (try
+        (doseq [sync? [true false]
+                value [:small large]
+                [meanwhile actual] [[#(k/assoc other % :newer {:sync? true}) nil]
+                                    [#(k/dissoc other % {:sync? true}) k/absent]]
+                :let [key [:contested sync? (count (str value)) actual]
+                      delete! (fn [rev]
+                                (try (let [r (k/dissoc st key {:sync? sync? :expected-revision rev})]
+                                       (if sync? r (<!! r)))
+                                     (catch Exception e e)))]]
+          (k/assoc st key value {:sync? true})
+          (let [refusal (with-redefs [dynamo/delete-item-conditional
+                                      (fn [& args]
+                                        (meanwhile key)
+                                        (apply delete-item-conditional args))]
+                          (delete! (k/revision st key {:sync? true})))]
+            (is (= :konserve/revision-mismatch (:type (ex-data refusal))))
+            (is (= actual (:actual (ex-data refusal)))))
+          (when-not actual
+            (is (= :newer (k/get st key nil {:sync? true})))
+            (k/assoc st key value {:sync? true})
+            (is (true? (delete! (k/revision st key {:sync? true})))))
+          (is (false? (k/exists? st key {:sync? true})))
+          (k/assoc st key :again {:sync? true :expected-revision k/absent})
+          (is (= :again (k/get st key nil {:sync? true})) "the delete left nothing behind"))
+        (finally
+          (doseq [s [st other]] (dynamo/release s {:sync? true}))
+          (store/delete-store spec {:sync? true}))))))
 
 (deftest dynamodb-concurrent-fenced-counter-test
   (testing "concurrent increments converge when the caller fences and retries, and

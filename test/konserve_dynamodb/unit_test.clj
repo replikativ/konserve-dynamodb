@@ -103,7 +103,7 @@
                 (fn [_ request]
                   (swap! calls inc)
                   (batch-response [] (.requestItems request))))
-        backing (dynamo/->DynamoDBStore client "test" true (atom {}))]
+        backing (dynamo/->DynamoDBStore client "test" true)]
     (with-redefs-fn {#'dynamo/batch-read-backoff! (fn [_])}
       (fn []
         (let [error (try (sl/-multi-read-blobs backing ["a"] {:sync? true})
@@ -116,7 +116,7 @@
 (deftest transaction-errors-are-not-capability-errors
   (let [failure (ex-info "Item size has exceeded the maximum allowed size" {})
         client (fake-client (fn [_ _] (throw failure)))
-        backing (dynamo/->DynamoDBStore client "test" true (atom {}))
+        backing (dynamo/->DynamoDBStore client "test" true)
         error (try
                 (sl/-multi-write-blobs backing
                                        {"a" {:header (byte-array 1)
@@ -142,7 +142,7 @@
                                {"test" [(last (get (.requestItems request) "test"))]} {}))
                             .build))
                     "transactWriteItems" (.build (TransactWriteItemsResponse/builder)))))
-        backing (assoc (dynamo/->DynamoDBStore client "test" true (atom {})) :overflow-write? true)]
+        backing (assoc (dynamo/->DynamoDBStore client "test" true) :overflow-write? true)]
     (with-redefs-fn {#'dynamo/batch-read-backoff! (fn [_])}
       (fn []
         (sl/-multi-write-blobs backing {"node" {:header (byte-array 1) :meta (byte-array 1)
@@ -159,7 +159,7 @@
                               (is (= "batchWriteItem" method))
                               (-> (BatchWriteItemResponse/builder)
                                   (.unprocessedItems (.requestItems request)) .build)))
-        backing (assoc (dynamo/->DynamoDBStore client "test" true (atom {})) :overflow-write? true)]
+        backing (assoc (dynamo/->DynamoDBStore client "test" true) :overflow-write? true)]
     (with-redefs-fn {#'dynamo/batch-read-backoff! (fn [_])}
       (fn []
         (let [error (try (sl/-multi-write-blobs backing
@@ -197,7 +197,7 @@
                       "transactWriteItems" (do (swap! transactions conj request)
                                                (.build (TransactWriteItemsResponse/builder))))))
           ;; The store reads eventually consistently, the default.
-          backing (dynamo/->DynamoDBStore client "test" false (atom {}))
+          backing (dynamo/->DynamoDBStore client "test" false)
           result (sl/-multi-delete-blobs backing ["a" "b" "a"] {:sync? true})]
       (is (= {"a" true "b" false} result))
       (is (= 1 (count @transactions)))
@@ -221,7 +221,7 @@
                         (.unprocessedItems ^java.util.Map
                          (if (> (count items) 1) {"test" [(last items)]} {}))
                         .build))))
-        backing (dynamo/->DynamoDBStore client "test" false (atom {}))
+        backing (dynamo/->DynamoDBStore client "test" false)
         ks (mapv #(str "k" %) (range 30))]
     (with-redefs-fn {#'dynamo/batch-read-backoff! (fn [_])}
       (fn []
@@ -240,7 +240,7 @@
                         (.unprocessedItems ^java.util.Map
                          {"test" (filterv #(= "stuck" (first (delete-request-keys [%]))) items)})
                         .build))))
-        backing (dynamo/->DynamoDBStore client "test" false (atom {}))]
+        backing (dynamo/->DynamoDBStore client "test" false)]
     (with-redefs-fn {#'dynamo/batch-read-backoff! (fn [_])}
       (fn []
         (let [{:keys [deleted failed]} (sl/-batch-delete-blobs backing ["a" "stuck" "b"] {:sync? true})]
@@ -251,7 +251,7 @@
 
 (deftest batch-delete-transport-errors-throw
   (let [failure (ex-info "network failure" {:sentinel true})
-        backing (dynamo/->DynamoDBStore (fake-client (fn [_ _] (throw failure))) "test" false (atom {}))]
+        backing (dynamo/->DynamoDBStore (fake-client (fn [_ _] (throw failure))) "test" false)]
     (is (identical? failure (try (sl/-batch-delete-blobs backing ["a"] {:sync? true})
                                  (catch Exception e e))))
     (is (= {:deleted #{} :failed {}} (sl/-batch-delete-blobs backing [] {:sync? true})))))
@@ -267,7 +267,7 @@
                                                           (key-item "konserve.fragment/x/0")
                                                           {}))
                       .build)))
-        backing (dynamo/->DynamoDBStore client "test" false (atom {}))
+        backing (dynamo/->DynamoDBStore client "test" false)
         first-page (sl/-key-page-blobs backing nil {:sync? true :limit 2})
         last-page (sl/-key-page-blobs backing (:cursor first-page) {:sync? true :limit 2})
         [r1 r2] @requests]
@@ -290,7 +290,7 @@
                                 (if (= 1 (swap! calls inc))
                                   (.build (BatchWriteItemResponse/builder))
                                   (throw failure))))
-          backing (dynamo/->DynamoDBStore client "test" false (atom {}))
+          backing (dynamo/->DynamoDBStore client "test" false)
           ks (mapv #(str "k" %) (range 60))
           {:keys [deleted failed] :as result} (sl/-batch-delete-blobs backing ks {:sync? true})]
       (is (= #{:deleted :failed} (set (keys result))))
@@ -312,7 +312,7 @@
                                         (.unprocessedItems ^java.util.Map {"test" [(last items)]})
                                         .build)
                                     (throw failure)))))
-          backing (dynamo/->DynamoDBStore client "test" false (atom {}))]
+          backing (dynamo/->DynamoDBStore client "test" false)]
       (with-redefs-fn {#'dynamo/batch-read-backoff! (fn [_])}
         (fn []
           (is (= {:deleted #{"a"} :failed {"b" failure}}
@@ -330,8 +330,8 @@
                              "scan" (-> (ScanResponse/builder)
                                         (.items ^java.util.Collection [(key-item "a")])
                                         .build))))
-            "test" false (atom {}))
-        broken (dynamo/->DynamoDBStore (fake-client (fn [_ _] (throw failure))) "test" false (atom {}))]
+            "test" false)
+        broken (dynamo/->DynamoDBStore (fake-client (fn [_ _] (throw failure))) "test" false)]
     (is (= {:deleted #{"a" "b"} :failed {}}
            (<!! (sl/-batch-delete-blobs ok ["a" "b"] {:sync? false}))))
     (is (= {:keys ["a"] :cursor nil} (<!! (sl/-key-page-blobs ok nil {:sync? false :limit 10}))))

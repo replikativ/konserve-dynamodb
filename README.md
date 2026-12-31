@@ -55,6 +55,15 @@ and at most eight retries. If keys remain unprocessed, the operation throws
 `:konserve.dynamodb/batch-read-incomplete`; it does not return them as missing.
 Single-item service errors also propagate to the caller.
 
+### Conditional writes and deletes
+
+`:expected-revision` on `k/assoc`, `k/assoc-in`, `k/update-in` and `k/dissoc` is
+sent as a `ConditionExpression`, so DynamoDB compares and writes or deletes in one
+step. The read of such an operation is strongly consistent. `konserve.gc/sweep!`
+uses the conditional delete: a key that is written again after the sweep listed it
+is kept. Each such delete is one `GetItem` and one `DeleteItem`; `BatchWriteItem`
+serves `k/batch-dissoc` and entries without a revision.
+
 ### Compression and Datahike item sizes
 
 Set `:config {:encoding {:compressor {:type :lz4}}}` in the store configuration
